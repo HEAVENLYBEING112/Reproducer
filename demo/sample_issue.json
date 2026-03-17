@@ -1,0 +1,5 @@
+{
+  "issue_text": "Title: divide() function returns None instead of raising error on division by zero\n\nEnvironment:\n- Python 3.11\n- Library version: mathutils 1.2.3\n\nDescription:\nWhen calling divide(10, 0), the function should raise a ZeroDivisionError or return a proper error. Instead, it silently returns None, causing downstream NoneType errors that are hard to trace.\n\nSteps to reproduce:\n```python\nfrom mathutils import divide\n\nresult = divide(10, 0)\nprint(result + 5)  # TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'\n```\n\nExpected behavior:\nEither raise ZeroDivisionError: division by zero or return None with documented behavior.\n\nActual behavior:\nReturns None silently, causing confusing downstream TypeError.\n\nStack trace:\nTraceback (most recent call last):\n  File test_divide.py, line 4, in <module>\n    print(result + 5)\nTypeError: unsupported operand type(s) for +: 'NoneType' and 'int'\n",
+  "repo_url": "https://github.com/example/mathutils",
+  "issue_number": 42
+}
