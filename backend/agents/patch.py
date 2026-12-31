@@ -1,34 +1,53 @@
 """
-Patch Architect: Generates a minimal correct fix + git diff for the reproduced bug.
+Patch Architect: Generates minimal fixes + unified git diffs.
+Optimizations:
+  - Patches only the matched crash file instead of every fetched repo file.
+  - Short-circuits deterministic Python SyntaxErrors without calling an LLM.
+  - Uses compact line-window SEARCH/REPLACE edits for larger files to cut token spend.
 """
 
 import ast
-import asyncio
-import html
+import difflib
 import json
 import re
-
-import ollama
+from typing import Optional
 
 try:
-    from ..models import PatchOutput, CrashLocation, InvestigatorOutput
-    from ..prompts import PATCH_SYSTEM, PATCH_USER
+    from ..llm_client import LLMClient, clean_json, extract_code_block
+    from ..models import CrashLocation, InvestigatorOutput, PatchOutput
+    from ..prompts import (
+        PATCH_SEARCH_REPLACE_SYSTEM,
+        PATCH_SEARCH_REPLACE_USER,
+        PATCH_SYSTEM,
+        PATCH_USER,
+    )
+    from .languages import REGISTRY
 except ImportError:
-    from models import PatchOutput, CrashLocation, InvestigatorOutput
-    from prompts import PATCH_SYSTEM, PATCH_USER
+    from llm_client import LLMClient, clean_json, extract_code_block
+    from models import CrashLocation, InvestigatorOutput, PatchOutput
+    from prompts import (
+        PATCH_SEARCH_REPLACE_SYSTEM,
+        PATCH_SEARCH_REPLACE_USER,
+        PATCH_SYSTEM,
+        PATCH_USER,
+    )
+    from agents.languages import REGISTRY
+
+WINDOW_RADIUS = 50
+WINDOW_THRESHOLD_LINES = 120
 
 
 class PatchArchitect:
-    def __init__(self):
-        self.client = ollama.Client(host="http://localhost:11434")
-        self.model = "mistral"
+
+    def __init__(self, llm_client: Optional[LLMClient] = None):
+        self.llm = llm_client or LLMClient()
 
     async def generate(
         self,
         crash: CrashLocation,
         investigation: InvestigatorOutput,
     ) -> PatchOutput:
-        repo_files: dict = getattr(investigation, "_repo_files", {})
+        repo_files: dict[str, str] = getattr(investigation, "_repo_files", {})
 
         error_type = (
             investigation.error_signatures[0].split(":")[0].strip()
@@ -42,78 +61,35 @@ class PatchArchitect:
         )
 
         if repo_files:
-            # Patch every fetched file and merge results
-            return await self._patch_all_files(
-                repo_files, crash, investigation, error_type, error_message
-            )
-        else:
-            # No repo files — use reproduction steps
-            raw_code = "\n".join(investigation.reproduction_steps)
-            clean_lines = [l for l in raw_code.splitlines() if not l.startswith("# FILE:")]
-            code_to_fix = "\n".join(clean_lines).strip()
-            return await self._patch_single(
-                file_path=crash.file_path,
-                code=code_to_fix,
-                crash=crash,
-                investigation=investigation,
-                error_type=error_type,
-                error_message=error_message,
-            )
-
-    async def _patch_all_files(
-        self,
-        repo_files: dict,
-        crash: CrashLocation,
-        investigation: InvestigatorOutput,
-        error_type: str,
-        error_message: str,
-    ) -> PatchOutput:
-        """
-        Patch EVERY fetched repo file independently and collect all results.
-        Stores per-file fixed content in _per_file_patches for the orchestrator
-        to use when pushing — avoids lossy merge/split round-trip.
-        """
-        all_original: list[str] = []
-        all_fixed: list[str] = []
-        all_diffs: list[str] = []
-        all_files: list[str] = []
-        per_file_patches: dict[str, str] = {}   # path -> fixed content
-        explanation = ""
-
-        for file_path, raw_code in repo_files.items():
-            clean_lines = [l for l in raw_code.splitlines() if not l.startswith("# FILE:")]
-            code = "\n".join(clean_lines).strip()
-
+            target_key = self._match_crash_file(crash.file_path, repo_files)
+            raw_code = repo_files[target_key]
+            code = self._strip_file_header(raw_code)
             result = await self._patch_single(
-                file_path=file_path,
+                file_path=target_key,
                 code=code,
                 crash=crash,
                 investigation=investigation,
                 error_type=error_type,
                 error_message=error_message,
             )
+            if result.fixed_code:
+                result._per_file_patches = {target_key: result.fixed_code}  # type: ignore[attr-defined]
+            return result
 
-            # Always record the file — even if unchanged, it must be pushed
-            fixed = result.fixed_code if result.fixed_code else code
-            per_file_patches[file_path] = fixed
-            all_files.append(file_path)
-            all_original.append(f"# --- {file_path} ---\n{result.original_code or code}")
-            all_fixed.append(f"# --- {file_path} ---\n{fixed}")
-            if result.git_diff:
-                all_diffs.append(result.git_diff)
-            if not explanation and result.explanation:
-                explanation = result.explanation
-
-        output = PatchOutput(
-            original_code="\n\n".join(all_original),
-            fixed_code="\n\n".join(all_fixed),
-            git_diff="\n\n".join(all_diffs),
-            explanation=explanation or "Patches applied to all fetched files.",
-            files_modified=all_files,
+        raw_code = "\n".join(investigation.reproduction_steps)
+        code_to_fix = self._strip_file_header(raw_code)
+        return await self._patch_single(
+            file_path=crash.file_path,
+            code=code_to_fix,
+            crash=crash,
+            investigation=investigation,
+            error_type=error_type,
+            error_message=error_message,
         )
-        # Attach per-file map directly so orchestrator doesn't need to re-split
-        output._per_file_patches = per_file_patches  # type: ignore[attr-defined]
-        return output
+
+    def _strip_file_header(self, raw_code: str) -> str:
+        clean_lines = [l for l in raw_code.splitlines() if not l.startswith("# FILE:")]
+        return "\n".join(clean_lines).strip()
 
     async def _patch_single(
         self,
@@ -124,30 +100,48 @@ class PatchArchitect:
         error_type: str,
         error_message: str,
     ) -> PatchOutput:
-        """Patch a single file — fix SyntaxError first, then run full LLM analysis."""
+        lang = REGISTRY.normalize(investigation.language)
         working_code = code
 
-        # Step 1: Fix any SyntaxError deterministically first so LLM can parse the file
-        if "SyntaxError" in error_type or "SyntaxError" in crash.stack_trace:
+        # Deterministic Python SyntaxError fix — skip LLM if AST now parses cleanly
+        if lang == "python" and ("SyntaxError" in error_type or "SyntaxError" in crash.stack_trace):
             syntax_result = self._fix_syntax_error(code, crash, error_message)
-            working_code = syntax_result.fixed_code if syntax_result.fixed_code else code
+            if syntax_result.fixed_code and syntax_result.fixed_code != code:
+                try:
+                    ast.parse(syntax_result.fixed_code)
+                    syntax_result.files_modified = [file_path]
+                    return syntax_result
+                except SyntaxError:
+                    working_code = syntax_result.fixed_code
 
-        # Step 2: Always run LLM for full bug analysis (logic, runtime, edge cases)
-        failing_snippet = re.sub(r"^\[(.*)]\$", r"\1", (crash.failing_snippet or "").strip())
-        if not failing_snippet or failing_snippet in ("unknown", ""):
-            failing_snippet = working_code
+        failing_snippet = re.sub(r"^\[(.*)\]$", r"\1", (crash.failing_snippet or "").strip())
+        if not failing_snippet or failing_snippet == "unknown":
+            failing_snippet = self._extract_window(working_code, crash.line_number)[0]
 
-        result = await self._llm_patch(
+        lines = working_code.splitlines()
+        if len(lines) > WINDOW_THRESHOLD_LINES and crash.line_number > 0:
+            result = await self._llm_search_replace_patch(
+                file_path=file_path,
+                code=working_code,
+                crash=crash,
+                language=lang,
+                error_type=error_type,
+                error_message=error_message,
+            )
+            if result.fixed_code:
+                result.files_modified = [file_path]
+                return result
+
+        result = await self._llm_full_patch(
             file_path=file_path,
             code=working_code,
             failing_snippet=failing_snippet,
             crash=crash,
-            investigation=investigation,
+            language=lang,
             error_type=error_type,
             error_message=error_message,
         )
 
-        # If LLM returned nothing useful, fall back to the syntax-only fix
         if not result.fixed_code and working_code != code:
             result.fixed_code = working_code
             result.git_diff = self._make_diff(code, working_code, file_path)
@@ -156,11 +150,23 @@ class PatchArchitect:
         result.files_modified = [file_path]
         return result
 
-    def _match_crash_file(self, crash_path: str, repo_files: dict) -> str:
+    def _extract_window(self, code: str, line_number: int) -> tuple[str, int, int]:
+        lines = code.splitlines()
+        if not lines:
+            return "", 1, 1
+        if line_number <= 0:
+            end = min(len(lines), WINDOW_RADIUS * 2)
+            return "\n".join(lines[:end]), 1, end
+        start = max(1, line_number - WINDOW_RADIUS)
+        end = min(len(lines), line_number + WINDOW_RADIUS)
+        return "\n".join(lines[start - 1 : end]), start, end
+
+    def _match_crash_file(self, crash_path: str, repo_files: dict[str, str]) -> str:
         """Return the repo_files key that best matches the crash file path."""
         if crash_path in repo_files:
             return crash_path
-        crash_name = crash_path.replace("\\", "/").split("/")[-1]
+        crash_norm = crash_path.replace("\\", "/")
+        crash_name = crash_norm.split("/")[-1]
         for key in repo_files:
             if key.replace("\\", "/").split("/")[-1] == crash_name:
                 return key
@@ -169,7 +175,7 @@ class PatchArchitect:
                 return key
         return next(iter(repo_files))
 
-    # ── Deterministic SyntaxError fixers ─────────────────────────────────────
+    # ── Deterministic Python SyntaxError fixers ───────────────────────────────
 
     def _fix_syntax_error(
         self, code: str, crash: CrashLocation, error_message: str
@@ -203,7 +209,7 @@ class PatchArchitect:
             elif "invalid syntax" in msg:
                 fixed, explanation = self._fix_invalid_syntax(lines, line_no)
             else:
-                explanation = f"SyntaxError on line {line_no}: {e.msg}. Manual fix required."
+                explanation = f"SyntaxError on line {line_no}: {e.msg}."
 
         if fixed == original:
             return PatchOutput(
@@ -214,11 +220,10 @@ class PatchArchitect:
                 files_modified=[crash.file_path],
             )
 
-        diff = self._make_diff(original, fixed, crash.file_path)
         return PatchOutput(
             original_code=original,
             fixed_code=fixed,
-            git_diff=diff,
+            git_diff=self._make_diff(original, fixed, crash.file_path),
             explanation=explanation,
             files_modified=[crash.file_path],
         )
@@ -227,26 +232,20 @@ class PatchArchitect:
         fixed_lines = lines[:]
         for i in range(min(error_line - 1, len(lines) - 1), -1, -1):
             line = lines[i]
-            opens = line.count("(")
-            closes = line.count(")")
-            if opens > closes:
-                missing = opens - closes
+            missing = line.count("(") - line.count(")")
+            if missing > 0:
                 fixed_lines[i] = line.rstrip() + (")" * missing)
-                explanation = (
-                    f"Line {i + 1} had {missing} unclosed parenthesis. "
-                    f"Added the missing closing parenthes{'is' if missing == 1 else 'es'}."
-                )
-                return "\n".join(fixed_lines), explanation
+                return "\n".join(fixed_lines), f"Added {missing} missing ')' on line {i + 1}."
         idx = max(0, error_line - 1)
         fixed_lines[idx] = lines[idx].rstrip() + ")"
-        return "\n".join(fixed_lines), f"Added missing ')' to line {error_line}."
+        return "\n".join(fixed_lines), f"Added missing ')' on line {error_line}."
 
     def _fix_unclosed_bracket(self, lines: list[str], error_line: int, msg: str) -> tuple[str, str]:
         char = "]" if "]" in (msg or "") else "}"
         fixed_lines = lines[:]
         idx = max(0, error_line - 1)
         fixed_lines[idx] = lines[idx].rstrip() + char
-        return "\n".join(fixed_lines), f"Added missing '{char}' to line {error_line}."
+        return "\n".join(fixed_lines), f"Added missing '{char}' on line {error_line}."
 
     def _fix_invalid_syntax(self, lines: list[str], error_line: int) -> tuple[str, str]:
         fixed_lines = lines[:]
@@ -256,7 +255,7 @@ class PatchArchitect:
         if any(line.lstrip().startswith(kw) for kw in keywords) and not line.endswith(":"):
             fixed_lines[idx] = line + ":"
             return "\n".join(fixed_lines), f"Added missing ':' at end of line {error_line}."
-        return "\n".join(fixed_lines), f"Invalid syntax on line {error_line}. Manual fix may be required."
+        return "\n".join(fixed_lines), f"Invalid syntax on line {error_line}."
 
     def _fix_unterminated_string(self, lines: list[str], error_line: int) -> tuple[str, str]:
         fixed_lines = lines[:]
@@ -269,113 +268,129 @@ class PatchArchitect:
         return "\n".join(fixed_lines), f"Unterminated string on line {error_line}."
 
     def _make_diff(self, original: str, fixed: str, file_path: str) -> str:
-        orig_lines = original.splitlines()
-        fixed_lines = fixed.splitlines()
-        diff_lines = [f"--- a/{file_path}", f"+++ b/{file_path}"]
-        for i, (o, f) in enumerate(zip(orig_lines, fixed_lines)):
-            if o != f:
-                diff_lines.append(f"@@ -{i+1},1 +{i+1},1 @@")
-                diff_lines.append(f"-{o}")
-                diff_lines.append(f"+{f}")
-        if len(fixed_lines) > len(orig_lines):
-            for line in fixed_lines[len(orig_lines):]:
-                diff_lines.append(f"+{line}")
-        return "\n".join(diff_lines)
+        diff = difflib.unified_diff(
+            original.splitlines(),
+            fixed.splitlines(),
+            fromfile=f"a/{file_path}",
+            tofile=f"b/{file_path}",
+            lineterm="",
+        )
+        return "\n".join(diff)
 
-    # ── LLM patch ─────────────────────────────────────────────────────────────
+    def _apply_search_replace(self, original: str, edits: list[dict]) -> Optional[str]:
+        updated = original
+        applied = 0
+        for edit in edits:
+            search = edit.get("search", "")
+            replace = edit.get("replace", "")
+            if search and search in updated:
+                updated = updated.replace(search, replace, 1)
+                applied += 1
+        return updated if applied > 0 and updated != original else None
 
-    async def _llm_patch(
+    # ── LLM patches ───────────────────────────────────────────────────────────
+
+    async def _llm_search_replace_patch(
+        self,
+        file_path: str,
+        code: str,
+        crash: CrashLocation,
+        language: str,
+        error_type: str,
+        error_message: str,
+    ) -> PatchOutput:
+        window, start, end = self._extract_window(code, crash.line_number)
+        user_msg = PATCH_SEARCH_REPLACE_USER.format(
+            language=language,
+            file_path=file_path,
+            line_number=crash.line_number,
+            function_name=crash.function_name,
+            error_type=error_type,
+            error_message=error_message,
+            stack_trace=crash.stack_trace[-800:],
+            window_start=start,
+            window_end=end,
+            code_window=window,
+        )
+        try:
+            raw_resp = await self.llm.generate(
+                prompt=user_msg,
+                system=PATCH_SEARCH_REPLACE_SYSTEM,
+                max_tokens=700,
+            )
+            data = json.loads(clean_json(raw_resp))
+            edits = data.get("edits") or []
+            fixed_code = self._apply_search_replace(code, edits)
+            if fixed_code:
+                return PatchOutput(
+                    original_code=code,
+                    fixed_code=fixed_code,
+                    git_diff=self._make_diff(code, fixed_code, file_path),
+                    explanation=data.get("explanation") or "Applied minimal search/replace fix.",
+                    files_modified=[file_path],
+                )
+        except Exception:
+            pass
+        return PatchOutput(original_code=code, files_modified=[file_path])
+
+    async def _llm_full_patch(
         self,
         file_path: str,
         code: str,
         failing_snippet: str,
         crash: CrashLocation,
-        investigation: InvestigatorOutput,
+        language: str,
         error_type: str,
         error_message: str,
     ) -> PatchOutput:
-        # Pass code as a separate section OUTSIDE the JSON prompt to avoid
-        # Mistral HTML-encoding quotes inside JSON string values
         user_msg = PATCH_USER.format(
-            language=investigation.language,
+            language=language,
             file_path=file_path,
             line_number=crash.line_number,
             function_name=crash.function_name,
             failing_snippet=failing_snippet,
             error_type=error_type,
             error_message=error_message,
-            stack_trace=crash.stack_trace[-1000:],
+            stack_trace=crash.stack_trace[-800:],
         )
-        # Append the full code AFTER the JSON instruction so it's context, not embedded
-        prompt = (
-            f"{PATCH_SYSTEM}\n\n"
-            f"{user_msg}\n\n"
-            f"FULL FILE CONTENT TO FIX:\n```\n{code}\n```"
-        )
+        prompt = f"{user_msg}\n\nFILE CONTENT ({file_path}):\n```\n{code[:6000]}\n```"
 
-        loop = asyncio.get_running_loop()
         raw_response = ""
         data = None
-
-        for _ in range(3):
-            response = await loop.run_in_executor(
-                None,
-                lambda: self.client.generate(model=self.model, prompt=prompt, stream=False),
+        for _ in range(2):
+            raw_response = await self.llm.generate(
+                prompt=prompt,
+                system=PATCH_SYSTEM,
+                max_tokens=1400,
             )
-            raw_response = response.get("response", "")
-            raw = self._clean_json(raw_response)
             try:
-                data = json.loads(raw)
+                data = json.loads(clean_json(raw_response))
                 break
             except json.JSONDecodeError:
                 continue
 
         if not data:
-            # Last resort: try to extract fixed_code from the raw response directly
-            fixed = self._extract_code_block(raw_response) or ""
+            fixed = extract_code_block(raw_response, language)
             return PatchOutput(
                 original_code=code,
                 fixed_code=fixed,
                 git_diff=self._make_diff(code, fixed, file_path) if fixed else "",
-                explanation=f"LLM returned non-JSON — extracted code block as fix." if fixed else
-                            f"Patch generation failed. Raw: {raw_response[:200]}",
+                explanation=(
+                    "Extracted code block from non-JSON LLM output."
+                    if fixed
+                    else f"Patch generation failed. Raw: {raw_response[:200]}"
+                ),
                 files_modified=[file_path],
             )
 
         fixed_code = data.get("fixed_code") or ""
-        original_code = data.get("original_code") or code
         git_diff = data.get("git_diff") or (
-            self._make_diff(original_code, fixed_code, file_path) if fixed_code else ""
+            self._make_diff(code, fixed_code, file_path) if fixed_code else ""
         )
-
         return PatchOutput(
-            original_code=original_code,
+            original_code=code,
             fixed_code=fixed_code,
             git_diff=git_diff,
             explanation=data.get("explanation") or "",
             files_modified=data.get("files_modified") or [file_path],
         )
-
-    def _clean_json(self, text: str) -> str:
-        # Unescape HTML entities FIRST — Mistral sometimes returns &quot; for "
-        text = html.unescape(text)
-        text = text.strip()
-        fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-        if fence:
-            text = fence.group(1).strip()
-        elif text.startswith("```"):
-            text = re.sub(r"^```(?:json)?", "", text).rstrip("`").strip()
-        obj_match = re.search(r"\{[\s\S]*\}", text)
-        if obj_match:
-            text = obj_match.group(0)
-        # Fix unescaped backslashes that break json.loads
-        text = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', text)
-        return text
-
-    def _extract_code_block(self, text: str) -> str:
-        """Pull the first fenced code block from a non-JSON LLM response."""
-        text = html.unescape(text)
-        m = re.search(r"```(?:python|py)?\s*([\s\S]*?)```", text)
-        if m:
-            return m.group(1).strip()
-        return ""

@@ -1,25 +1,28 @@
 """
-Test Generator: Creates a unit test that fails before the fix and passes after.
+Test Generator: Creates a minimal unit test that fails before the fix and passes after.
+Uses language plugin test frameworks and concise diff-focused context to minimize tokens.
 """
 
-import asyncio
 import json
-import re
-
-import ollama
+from typing import Optional
 
 try:
-    from ..models import TestOutput, CrashLocation, PatchOutput
+    from ..llm_client import LLMClient, clean_json
+    from ..models import CrashLocation, PatchOutput, TestOutput
     from ..prompts import TEST_GENERATOR_SYSTEM, TEST_GENERATOR_USER
+    from .languages import REGISTRY
 except ImportError:
-    from models import TestOutput, CrashLocation, PatchOutput
+    from llm_client import LLMClient, clean_json
+    from models import CrashLocation, PatchOutput, TestOutput
     from prompts import TEST_GENERATOR_SYSTEM, TEST_GENERATOR_USER
+    from agents.languages import REGISTRY
 
 
 class TestGenerator:
-    def __init__(self):
-        self.client = ollama.Client(host="http://localhost:11434")
-        self.model = "mistral"
+    __test__ = False
+
+    def __init__(self, llm_client: Optional[LLMClient] = None):
+        self.llm = llm_client or LLMClient()
 
     async def generate(
         self,
@@ -27,117 +30,75 @@ class TestGenerator:
         patch: PatchOutput,
         language: str,
     ) -> TestOutput:
-        # Derive error type/message from stack trace
+        plugin = REGISTRY.get(language)
+        framework = plugin.test_framework
+
         error_type = "Error"
         error_message = ""
         for line in crash.stack_trace.splitlines():
-            if "Error:" in line or "Exception:" in line:
+            if "Error:" in line or "Exception:" in line or "panic:" in line or "error:" in line:
                 parts = line.strip().split(":", 1)
                 error_type = parts[0].strip()
                 error_message = parts[1].strip() if len(parts) > 1 else ""
                 break
 
-        # For SyntaxError with a known fix: generate test deterministically
-        if "SyntaxError" in error_type and patch.fixed_code:
-            return self._syntax_error_test(patch, crash, language)
+        if plugin.canonical == "python" and "SyntaxError" in error_type and patch.fixed_code:
+            return self._fallback_test(patch, crash, plugin.canonical)
 
-        # No fixed code means patch failed — return a placeholder
         if not patch.fixed_code:
             return TestOutput(
-                test_code="# Patch generation did not produce fixed code — test cannot be generated.",
+                test_code=f"// Patch generation did not produce fixed code for {crash.file_path}",
                 test_name=f"test_{crash.function_name or 'unknown'}",
                 before_result="FAIL",
                 after_result="PASS",
-                framework="pytest" if language == "python" else "jest",
+                framework=framework,
             )
 
+        # Send only the unified diff + bounded fixed code to keep token spend low
         user_msg = TEST_GENERATOR_USER.format(
-            language=language,
+            language=plugin.canonical,
+            framework=framework,
             function_name=crash.function_name,
             file_path=crash.file_path,
-            original_code=patch.original_code,
-            fixed_code=patch.fixed_code,
             error_type=error_type,
             error_message=error_message,
+            git_diff=(patch.git_diff or "")[:2000],
+            fixed_code=patch.fixed_code[:3000],
         )
-        prompt = f"{TEST_GENERATOR_SYSTEM}\n\n{user_msg}"
-        loop = asyncio.get_running_loop()
-        response = await loop.run_in_executor(
-            None,
-            lambda: self.client.generate(model=self.model, prompt=prompt, stream=False),
-        )
-
-        raw = self._clean_json(response.get("response", ""))
 
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
+            raw_resp = await self.llm.generate(
+                prompt=user_msg,
+                system=TEST_GENERATOR_SYSTEM,
+                max_tokens=700,
+            )
+            data = json.loads(clean_json(raw_resp))
+        except Exception:
             data = {}
-
-        framework_map = {
-            "python": "pytest",
-            "javascript": "jest",
-            "typescript": "jest",
-            "go": "testing",
-            "java": "junit",
-            "rust": "cargo test",
-        }
 
         test_code = data.get("test_code") or ""
         if not test_code or test_code == "# Test generation failed":
-            return self._syntax_error_test(patch, crash, language)
+            return self._fallback_test(patch, crash, plugin.canonical)
 
         return TestOutput(
             test_code=test_code,
             test_name=data.get("test_name") or f"test_{crash.function_name or 'unknown'}",
             before_result="FAIL",
             after_result="PASS",
-            framework=data.get("framework") or framework_map.get(language, "pytest"),
+            framework=data.get("framework") or framework,
         )
 
-    def _syntax_error_test(self, patch: PatchOutput, crash: CrashLocation, language: str) -> TestOutput:
-        """Generate a compile/parse test for SyntaxError fixes."""
-        fn_name = "test_code_has_no_syntax_errors"
-        if language == "python":
-            # Escape the fixed code for embedding in a string literal
-            escaped = patch.fixed_code.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
-            test_code = (
-                'import ast\n\n'
-                f'FIXED_CODE = """\n{patch.fixed_code}\n"""\n\n'
-                f'def {fn_name}():\n'
-                '    # Verify the fixed code parses without SyntaxError\n'
-                '    try:\n'
-                '        ast.parse(FIXED_CODE)\n'
-                '    except SyntaxError as e:\n'
-                '        raise AssertionError(f"SyntaxError still present: {e}")\n'
-            )
-            return TestOutput(
-                test_code=test_code,
-                test_name=fn_name,
-                before_result="FAIL",
-                after_result="PASS",
-                framework="pytest",
-            )
-        # JS/TS fallback
+    def _fallback_test(
+        self, patch: PatchOutput, crash: CrashLocation, language: str
+    ) -> TestOutput:
+        plugin = REGISTRY.get(language)
+        fn_name = "test_code_compiles_and_passes"
         return TestOutput(
-            test_code=f"// Fixed code:\n{patch.fixed_code}",
+            test_code=plugin.build_fallback_test(
+                patch.fixed_code, crash.file_path, crash.function_name
+            ),
             test_name=fn_name,
             before_result="FAIL",
             after_result="PASS",
-            framework="jest",
+            framework=plugin.test_framework,
         )
-
-    def _clean_json(self, text: str) -> str:
-        import html
-        text = html.unescape(text)
-        text = text.strip()
-        fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-        if fence:
-            text = fence.group(1).strip()
-        elif text.startswith("```"):
-            text = re.sub(r"^```(?:json)?", "", text).rstrip("`").strip()
-        obj_match = re.search(r"\{[\s\S]*\}", text)
-        if obj_match:
-            text = obj_match.group(0)
-        text = re.sub(r'\\(?!["\\\//bfnrtu])', r'\\\\', text)
-        return text

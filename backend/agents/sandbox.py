@@ -1,16 +1,12 @@
 """
-Sandbox Pilot: Executes reproduction steps in an ephemeral Docker container.
+Sandbox Pilot: Executes reproduction steps in an ephemeral Docker container
+(with clean local fallback on macOS/Linux/Windows when Docker is unavailable).
 
-Security constraints:
+Security constraints in Docker mode:
   - Memory limited to 256MB
   - No network access (--network none)
-  - Read-only filesystem (except /tmp)
   - Non-root user
   - Auto-removed after execution
-
-Retry logic:
-  - Detects version mismatch errors and adjusts commands
-  - Retries up to MAX_RETRIES times with adapted commands
 """
 
 import asyncio
@@ -26,30 +22,17 @@ from typing import Callable, Optional
 
 try:
     import docker
-    from docker.errors import ContainerError, ImageNotFound, APIError
+    from docker.errors import ContainerError
 except ImportError:
     docker = None
     ContainerError = Exception
-    ImageNotFound = Exception
-    APIError = Exception
 
 try:
     from ..models import SandboxResult
+    from .languages import LANGUAGE_IMAGES, REGISTRY
 except ImportError:
     from models import SandboxResult
-
-
-LANGUAGE_IMAGES = {
-    "python": "python:3.11-slim",
-    "javascript": "node:20-slim",
-    "typescript": "node:20-slim",
-    "node": "node:20-slim",
-    "go": "golang:1.22-alpine",
-    "java": "eclipse-temurin:21-alpine",
-    "rust": "rust:1.77-slim",
-    "ruby": "ruby:3.3-slim",
-    "php": "php:8.3-cli",
-}
+    from agents.languages import LANGUAGE_IMAGES, REGISTRY
 
 MAX_RETRIES = 3
 TIMEOUT_SECONDS = 60
@@ -75,19 +58,22 @@ class SandboxPilot:
         steps: list[str],
         log_fn: Optional[Callable] = None,
     ) -> SandboxResult:
-        image = LANGUAGE_IMAGES.get(language.lower(), "python:3.11-slim")
+        plugin = REGISTRY.get(language)
+        image = plugin.docker_image
         script = self._build_script(language, dependencies, steps)
 
+        result = SandboxResult(reproduced=False, exit_code=-1, execution_time_ms=0)
         for attempt in range(1, MAX_RETRIES + 1):
             if log_fn:
-                log_fn(f"Sandbox attempt {attempt}/{MAX_RETRIES} using image {image}…")
+                mode = image if self.client else f"local:{plugin.canonical}"
+                log_fn(f"Sandbox attempt {attempt}/{MAX_RETRIES} ({mode})…")
 
             result = await asyncio.get_running_loop().run_in_executor(
                 None, self._run_container, image, script
             )
 
             if result.exit_code != 0:
-                adapted = self._adapt_commands(script, result.stderr, language, attempt)
+                adapted = self._adapt_commands(script, result.stderr, plugin.canonical, attempt)
                 if adapted != script:
                     if log_fn:
                         log_fn("Environment mismatch detected — adapting commands.")
@@ -104,11 +90,12 @@ class SandboxPilot:
         if self.client is None:
             return self._run_local(script)
 
+        container_script = f"cd /tmp\n{script}"
         start_ms = int(time.time() * 1000)
         try:
             container = self.client.containers.run(
                 image=image,
-                command=["sh", "-c", script],
+                command=["sh", "-c", container_script],
                 mem_limit=MEMORY_LIMIT,
                 cpu_quota=CPU_QUOTA,
                 network_disabled=True,
@@ -154,21 +141,16 @@ class SandboxPilot:
             )
 
     def _run_local(self, script: str) -> SandboxResult:
-        """
-        Fallback when Docker is unavailable.
-        On Windows: write code files directly with Python open() and run them.
-        On Linux/Mac: run the shell script directly.
-        """
+        """Fallback execution inside an isolated temporary directory when Docker is unavailable."""
         start_ms = int(time.time() * 1000)
         with tempfile.TemporaryDirectory() as tmpdir:
             try:
                 if platform.system() == "Windows":
                     return self._run_local_windows(script, tmpdir, start_ms)
 
-                # Linux/Mac — run the shell script directly
-                bash = shutil.which("bash") or shutil.which("sh") or "sh"
+                sh_bin = shutil.which("bash") or shutil.which("sh") or "sh"
                 proc = subprocess.run(
-                    [bash, "-c", script],
+                    [sh_bin, "-c", script],
                     cwd=tmpdir,
                     capture_output=True,
                     text=True,
@@ -202,13 +184,9 @@ class SandboxPilot:
                 )
 
     def _run_local_windows(self, script: str, tmpdir: str, start_ms: int) -> SandboxResult:
-        """
-        Windows fallback: decode base64-encoded repro files, write them to disk,
-        then run each one. pip/npm failures are non-fatal (|| true equivalent).
-        """
+        """Windows fallback: materialize heredoc/base64 files in tmpdir and run commands."""
         stdout_acc = ""
         stderr_acc = ""
-
         b64_pattern = re.compile(
             r"""python -c "import base64.*?open\('([^']+)','w'\)\.write\(base64\.b64decode\('([A-Za-z0-9+/=]+)'\)\.decode\(\)\)"""
         )
@@ -216,41 +194,43 @@ class SandboxPilot:
         lines = script.splitlines()
         i = 0
         while i < len(lines):
-            line = lines[i].strip()
+            line = lines[i]
+            stripped = line.strip()
             i += 1
-
-            if not line or line.startswith("cd "):
+            if not stripped or stripped.startswith("cd "):
                 continue
 
-            # Decode and write file
-            m = b64_pattern.search(line)
+            heredoc_m = re.match(r"cat\s+<<\s+'([^']+)'\s+>\s+(.+)$", stripped)
+            if heredoc_m:
+                marker, rel_file = heredoc_m.group(1), heredoc_m.group(2).strip()
+                content_lines = []
+                while i < len(lines) and lines[i] != marker:
+                    content_lines.append(lines[i])
+                    i += 1
+                if i < len(lines) and lines[i] == marker:
+                    i += 1
+                dest = os.path.join(tmpdir, os.path.basename(rel_file))
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write("\n".join(content_lines) + "\n")
+                continue
+
+            m = b64_pattern.search(stripped)
             if m:
-                dest_path = m.group(1).replace("/tmp/", tmpdir.replace("\\", "/") + "/")
+                dest_path = os.path.join(tmpdir, os.path.basename(m.group(1)))
                 code = base64.b64decode(m.group(2)).decode("utf-8")
-                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                 with open(dest_path, "w", encoding="utf-8") as f:
                     f.write(code)
                 continue
 
-            # Rewrite /tmp/ paths to tmpdir
-            line = line.replace("/tmp/", tmpdir.replace("\\", "/") + "/")
-
-            # Strip || true (Windows shell doesn't support it)
-            is_nonfatal = "|| true" in line
-            line = line.replace("|| true", "").strip()
-
+            is_nonfatal = "|| true" in stripped
+            cmd = stripped.replace("|| true", "").strip()
             proc = subprocess.run(
-                line, shell=True, cwd=tmpdir,
+                cmd, shell=True, cwd=tmpdir,
                 capture_output=True, text=True, timeout=TIMEOUT_SECONDS,
             )
             stdout_acc += proc.stdout
             stderr_acc += proc.stderr
-
-            if proc.returncode != 0:
-                if is_nonfatal:
-                    # pip/npm failure — log but continue
-                    stdout_acc += f"[non-fatal] command failed: {line}\n"
-                    continue
+            if proc.returncode != 0 and not is_nonfatal:
                 elapsed = int(time.time() * 1000) - start_ms
                 return SandboxResult(
                     reproduced=True,
@@ -272,74 +252,35 @@ class SandboxPilot:
     def _build_script(
         self, language: str, dependencies: list[str], steps: list[str]
     ) -> str:
-        """
-        Build the shell script to run inside the container (or locally).
-        - Dependencies are installed with pip/npm (failures are non-fatal)
-        - Each step that looks like raw code is base64-encoded and written to
-          its own named file, then executed separately
-        - Shell commands (pip, cd, export) are passed through as-is
-        """
-        lines = ["cd /tmp"]  # no set -e: pip failures must not abort the run
+        """Build a POSIX-portable script for the requested language using its plugin."""
+        plugin = REGISTRY.get(language)
+        lines: list[str] = []
+        lines.extend(plugin.build_install_commands(dependencies))
 
-        if dependencies:
-            if language == "python":
-                pkgs = " ".join(f'"{d}"' for d in dependencies)
-                # || true: never abort on pip failure
-                lines.append(f"pip install --quiet {pkgs} 2>&1 || true")
-            elif language in ("javascript", "typescript", "node"):
-                pkgs = " ".join(dependencies)
-                lines.append(f"npm install --silent {pkgs} 2>&1 || true")
-
-        file_counter = {"python": 0, "js": 0}
-
+        step_idx = 0
         for step in steps:
             stripped = step.strip()
             if not stripped:
                 continue
-
-            # Shell command — pass through directly
-            if any(stripped.startswith(cmd) for cmd in
-                   ("pip ", "npm ", "node ", "python ", "python3 ", "cd ", "export ", "npx ")):
+            if any(stripped.startswith(prefix) for prefix in plugin.shell_prefixes):
                 lines.append(stripped)
                 continue
-
-            # Raw Python code
-            if language == "python":
-                file_counter["python"] += 1
-                fname = f"repro_{file_counter['python']}.py"
-                b64 = base64.b64encode(stripped.encode("utf-8")).decode("ascii")
-                lines.append(
-                    f"python -c \"import base64; "
-                    f"open('/tmp/{fname}','w').write(base64.b64decode('{b64}').decode())\""
-                )
-                lines.append(f"python /tmp/{fname}")
-
-            # Raw JS/TS code
-            elif language in ("javascript", "typescript", "node"):
-                file_counter["js"] += 1
-                fname = f"repro_{file_counter['js']}.js"
-                b64 = base64.b64encode(stripped.encode("utf-8")).decode("ascii")
-                lines.append(
-                    f"python -c \"import base64; "
-                    f"open('/tmp/{fname}','w').write(base64.b64decode('{b64}').decode())\""
-                )
-                lines.append(f"node /tmp/{fname}")
-
-            else:
-                lines.append(stripped)
+            step_idx += 1
+            lines.extend(plugin.build_code_step(stripped, step_idx, dependencies))
 
         return "\n".join(lines)
 
     def _adapt_commands(self, script: str, stderr: str, language: str, attempt: int) -> str:
-        if "python" in language.lower():
+        lang = REGISTRY.normalize(language)
+        if lang == "python":
             if re.search(r"requires Python [23]\.\d+", stderr):
                 return re.sub(r"python3\.\d+", f"python3.{10 + attempt}", script)
-
-        if language in ("javascript", "typescript", "node"):
+            if "no matching distribution found" in stderr.lower():
+                return re.sub(r"([a-zA-Z0-9_-]+)==[\d.]+", r"\1", script)
+        elif lang in ("javascript", "typescript"):
             if "unsupported node.js version" in stderr.lower():
-                return script.replace("node", f"node{16 + attempt}")
-
-        if "no matching distribution found" in stderr.lower():
-            return re.sub(r"([a-zA-Z0-9_-]+)==[\d.]+", r"\1", script)
-
+                return script.replace("node ", f"node{16 + attempt} ")
+        elif lang == "cpp":
+            if "c++20" in stderr.lower() or "unrecognized command-line option" in stderr.lower():
+                return script.replace("-std=c++20", "-std=c++17")
         return script

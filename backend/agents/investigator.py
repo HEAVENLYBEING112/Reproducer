@@ -1,111 +1,171 @@
 """
 Semantic Investigator: Parses raw issue text into structured reproduction data.
-Uses Ollama for analysis.
+Supports fast deterministic raw-code & fenced-block detection across all registered languages
+before falling back to the configured LLM.
 """
 
-import ast
-import asyncio
 import json
 import re
-
-import ollama
+from typing import Optional
 
 try:
+    from ..llm_client import LLMClient, clean_json
     from ..models import InvestigatorOutput
     from ..prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
+    from .languages import REGISTRY
 except ImportError:
+    from llm_client import LLMClient, clean_json
     from models import InvestigatorOutput
     from prompts import INVESTIGATOR_SYSTEM, INVESTIGATOR_USER
+    from agents.languages import REGISTRY
 
 
 class SemanticInvestigator:
 
-    def __init__(self):
-        self.client = ollama.Client(host="http://localhost:11434")
-        self.model = "mistral"
+    def __init__(self, llm_client: Optional[LLMClient] = None):
+        self.llm = llm_client or LLMClient()
 
-    async def analyze(self, issue_text: str) -> InvestigatorOutput:
-        # Pre-LLM: if the issue text IS raw code, detect it directly
-        direct = self._try_direct_parse(issue_text)
+    async def analyze(
+        self, issue_text: str, language_hint: Optional[str] = None
+    ) -> InvestigatorOutput:
+        hint_norm = REGISTRY.normalize(language_hint) if REGISTRY.has(language_hint) else None
+
+        # Pre-LLM 1: Raw code snippet in any supported language
+        direct = self._try_direct_parse(issue_text, hint_norm)
         if direct:
             return direct
 
-        prompt = f"{INVESTIGATOR_SYSTEM}\n\n{INVESTIGATOR_USER.format(issue_text=issue_text)}"
-        loop = asyncio.get_running_loop()
-        response = await loop.run_in_executor(
-            None,
-            lambda: self.client.generate(model=self.model, prompt=prompt, stream=False),
+        # Pre-LLM 2: Issue already has a clear fenced code block + error signature
+        fast = self._try_structured_issue_parse(issue_text, hint_norm)
+        if fast:
+            return fast
+
+        user_prompt = INVESTIGATOR_USER.format(
+            language_hint=hint_norm or "auto",
+            issue_text=issue_text[:6000],
+        )
+        raw_resp = await self.llm.generate(
+            prompt=user_prompt,
+            system=INVESTIGATOR_SYSTEM,
+            max_tokens=800,
         )
 
-        raw = self._clean_json(response.get("response", ""))
+        raw = clean_json(raw_resp)
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
             data = {}
 
+        detected_lang = (
+            hint_norm
+            or (REGISTRY.normalize(data.get("language")) if data.get("language") else None)
+            or REGISTRY.detect_from_text(issue_text)
+            or "python"
+        )
+
         steps = self._sanitize_steps(data.get("reproduction_steps") or [])
-        # If LLM gave no steps, fall back to treating the issue text as the code
         if not steps:
-            steps = self._extract_code_blocks(issue_text)
+            steps = REGISTRY.extract_code_blocks(issue_text, detected_lang)
 
         return InvestigatorOutput(
-            language=data.get("language") or "python",
+            language=detected_lang,
             dependencies=data.get("dependencies") or [],
             reproduction_steps=steps,
             expected_behavior=data.get("expected_behavior") or "",
-            error_signatures=data.get("error_signatures") or [],
-            risk_assessment=data.get("risk_assessment"),
+            error_signatures=data.get("error_signatures") or self._extract_error_signatures(issue_text),
+            risk_assessment=data.get("risk_assessment") or "medium",
         )
 
-    def _try_direct_parse(self, text: str) -> InvestigatorOutput | None:
-        """
-        If the input looks like raw Python code (not a prose issue description),
-        parse it directly with ast to find syntax errors without calling the LLM.
-        """
+    def _try_direct_parse(
+        self, text: str, language_hint: Optional[str] = None
+    ) -> Optional[InvestigatorOutput]:
+        """Detect raw source code in any supported language without calling the LLM."""
         stripped = text.strip()
-        # Heuristic: looks like code if it has no markdown headers, no "Title:",
-        # and contains Python keywords at the start of lines
-        has_prose = any(
-            stripped.lower().startswith(p)
-            for p in ("title:", "**title", "description:", "bug:", "#")
-        )
-        code_lines = [
-            l for l in stripped.splitlines()
-            if re.match(r"^\s*(def |class |import |from |for |while |if |print\(|[a-z_]+ ?=)", l)
-        ]
-        if has_prose or len(code_lines) < 2:
+        if not stripped:
             return None
 
-        # Try to compile and catch SyntaxError
-        error_signatures = []
-        try:
-            ast.parse(stripped)
-        except SyntaxError as e:
-            error_signatures = [f"SyntaxError: {e.msg} (line {e.lineno})"]
+        if language_hint:
+            plugin = REGISTRY.get(language_hint)
+            detected = plugin.detect_raw_code(stripped)
+            if detected:
+                sigs, risk = detected
+                return InvestigatorOutput(
+                    language=plugin.canonical,
+                    dependencies=[],
+                    reproduction_steps=[stripped],
+                    expected_behavior="Code compiles and runs without errors",
+                    error_signatures=sigs,
+                    risk_assessment=risk,
+                )
+
+        # Check all registered plugins (Python first, then compiled/typed languages)
+        for plugin in REGISTRY.all_plugins():
+            detected = plugin.detect_raw_code(stripped)
+            if detected:
+                sigs, risk = detected
+                return InvestigatorOutput(
+                    language=plugin.canonical,
+                    dependencies=[],
+                    reproduction_steps=[stripped],
+                    expected_behavior="Code compiles and runs without errors",
+                    error_signatures=sigs,
+                    risk_assessment=risk,
+                )
+        return None
+
+    def _try_structured_issue_parse(
+        self, text: str, language_hint: Optional[str] = None
+    ) -> Optional[InvestigatorOutput]:
+        """Fast-path for issues containing an explicit fenced code block and error/crash text."""
+        detected_lang = language_hint or REGISTRY.detect_from_text(text)
+        if not detected_lang:
+            return None
+
+        plugin = REGISTRY.get(detected_lang)
+        # Only pull blocks tagged for this language or untagged reproduction blocks (skip traceback fences)
+        blocks = []
+        for tag, body in re.findall(r"```([a-zA-Z0-9_+-]*)\s*([\s\S]*?)```", text):
+            tag_l = tag.strip().lower()
+            body_s = body.strip()
+            if not body_s:
+                continue
+            if tag_l in ("traceback", "stderr", "console", "output", "log"):
+                continue
+            if tag_l and not plugin.matches_name(tag_l) and tag_l not in plugin.fence_tags:
+                continue
+            blocks.append(body_s)
+
+        if not blocks:
+            return None
+
+        sigs = self._extract_error_signatures(text)
+        if not sigs:
+            return None
 
         return InvestigatorOutput(
-            language="python",
+            language=plugin.canonical,
             dependencies=[],
-            reproduction_steps=[stripped],
-            expected_behavior="Code runs without errors",
-            error_signatures=error_signatures,
-            risk_assessment="high" if error_signatures else "medium",
+            reproduction_steps=blocks,
+            expected_behavior="Code compiles and executes without error",
+            error_signatures=sigs,
+            risk_assessment="high",
         )
 
-    def _extract_code_blocks(self, text: str) -> list[str]:
-        """Pull fenced code blocks out of prose, or return the whole text as one step."""
-        blocks = re.findall(r"```(?:python|py)?\s*([\s\S]*?)```", text)
-        if blocks:
-            return [b.strip() for b in blocks if b.strip()]
-        # No fences — return the whole text trimmed
-        return [text.strip()]
+    def _extract_error_signatures(self, text: str) -> list[str]:
+        sigs: list[str] = []
+        for line in text.splitlines():
+            s = line.strip()
+            if re.match(
+                r"^([A-Z]\w*(?:Error|Exception)|panic|Fatal error|error\[E\d+\]|CompilationError):\s*.+",
+                s,
+            ):
+                sigs.append(s)
+        return sigs[:5]
 
-    def _sanitize_steps(self, steps: list) -> list:
+    def _sanitize_steps(self, steps: list) -> list[str]:
         """Remove shell noise lines that break sandbox execution."""
         noise = re.compile(
-            r"^\s*("
-            r"2>&1|echo\s|%errorlevel%|\$\?|set -|export \w+=|@echo"
-            r")\s*$",
+            r"^\s*(2>&1|echo\s|%errorlevel%|\$\?|set -|export \w+=|@echo)\s*$",
             re.IGNORECASE,
         )
         cleaned = []
@@ -116,21 +176,6 @@ class SemanticInvestigator:
                 continue
             step = re.sub(r"\s+2>&1\s*$", "", step)
             step = re.sub(r"\s*&&\s*echo Exit code:.*$", "", step, flags=re.IGNORECASE)
-            cleaned.append(step.strip())
-        return cleaned or steps
-
-    def _clean_json(self, text: str) -> str:
-        """Extract and sanitize JSON from raw LLM output."""
-        import html
-        text = html.unescape(text)
-        text = text.strip()
-        fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
-        if fence:
-            text = fence.group(1).strip()
-        elif text.startswith("```"):
-            text = re.sub(r"^```(?:json)?", "", text).rstrip("`").strip()
-        obj_match = re.search(r"\{[\s\S]*\}", text)
-        if obj_match:
-            text = obj_match.group(0)
-        text = re.sub(r'\\(?!["\\\/bfnrtu])', r'\\\\', text)
-        return text
+            if step.strip():
+                cleaned.append(step.strip())
+        return cleaned

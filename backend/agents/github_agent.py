@@ -10,6 +10,11 @@ from typing import Optional
 
 import httpx
 
+try:
+    from .languages import REGISTRY
+except ImportError:
+    from agents.languages import REGISTRY
+
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO  = os.environ.get("GITHUB_REPO", "HEAVENLYBEING112/triage")
 API_BASE     = "https://api.github.com"
@@ -82,22 +87,21 @@ async def fetch_repo_tree(repo: str, ref: str = "main") -> list[str]:
 
 def extract_file_paths_from_text(text: str) -> list[str]:
     """
-    Pull file paths mentioned in issue text or stack traces.
-    Matches patterns like: File "foo/bar.py", line 12
-    or plain paths like src/utils.py
+    Pull file paths mentioned in issue text or stack traces across all supported languages.
     """
     paths = set()
+    exts = "|".join(ext.lstrip(".") for ext in REGISTRY.all_extensions())
 
-    # Python traceback: File "path/to/file.py", line N
-    for m in re.finditer(r'File ["\']([^"\']+\.(py|js|ts|go|java|rb|php|rs))["\']', text):
+    # Python/generic quoted paths: File "path/to/file.ext"
+    for m in re.finditer(rf'File ["\']([^"\']+\.(?:{exts}))["\']', text):
         p = m.group(1)
-        if not p.startswith("<"):  # skip <string>, <stdin>
+        if not p.startswith("<"):
             paths.add(p)
 
-    # Plain file references: something.py or src/foo/bar.ts
-    for m in re.finditer(r'\b([\w./\-]+\.(py|js|ts|go|java|rb|php|rs))\b', text):
+    # Plain file references: src/foo/bar.cpp, Main.java, lib/app.dart, etc.
+    for m in re.finditer(rf'\b([\w./\-]+\.(?:{exts}))\b', text):
         p = m.group(1)
-        if "/" in p or len(p) > 6:  # skip bare 'foo.py' with no path context
+        if "/" in p or len(p) > 4:
             paths.add(p)
 
     return list(paths)
@@ -113,32 +117,25 @@ def find_relevant_files(
     From the full repo tree, pick the most relevant files for the issue.
     Priority: files mentioned by name > files matching error keywords > source files.
     """
-    ext_map = {
-        "python": ".py", "javascript": ".js", "typescript": ".ts",
-        "go": ".go", "java": ".java", "rust": ".rs", "ruby": ".rb",
-    }
-    ext = ext_map.get(language.lower(), ".py")
+    plugin = REGISTRY.get(language)
+    exts = plugin.extensions
 
-    # Files explicitly named in the issue
     mentioned = extract_file_paths_from_text(issue_text)
     scored: list[tuple[int, str]] = []
 
     issue_lower = issue_text.lower()
     for path in all_files:
-        if not path.endswith(ext):
+        matched_ext = next((e for e in exts if path.endswith(e)), None)
+        if not matched_ext:
             continue
         score = 0
-        filename = path.split("/")[-1].replace(ext, "")
-        # Mentioned directly
+        filename = path.split("/")[-1].removesuffix(matched_ext)
         if any(path.endswith(m) or m in path for m in mentioned):
             score += 100
-        # Filename appears in issue text
         if filename.lower() in issue_lower:
             score += 50
-        # Common source dirs
-        if any(path.startswith(d) for d in ("src/", "lib/", "app/", "core/")):
+        if any(path.startswith(d) for d in ("src/", "lib/", "app/", "core/", "Sources/", "cmd/", "pkg/")):
             score += 10
-        # Skip tests for fetching (we generate our own)
         if "test" in path.lower():
             score -= 20
         scored.append((score, path))

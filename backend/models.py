@@ -65,6 +65,8 @@ class PatchOutput(BaseModel):
 
 
 class TestOutput(BaseModel):
+    __test__ = False
+
     test_code: str = "# Test generation failed"
     test_name: str = "test_unknown"
     before_result: str = "FAIL"

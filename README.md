@@ -73,18 +73,22 @@ Issue Text / GitHub Webhook
 ### 1. Clone & configure
 
 ```bash
-git clone https://github.com/HEAVENLYBEING112/triage
-cd the-reproducer
+git clone https://github.com/HEAVENLYBEING112/Reproducer
+cd Reproducer
 cp .env.example .env
-# Edit .env — add your GITHUB_TOKEN
+# Edit .env — add GITHUB_TOKEN and optionally configure LLM_PROVIDER / LLM_MODEL
 ```
 
-### 2. Pull the LLM
+### 2. Configure the LLM (Local Ollama or Cloud API)
+
+For local execution with Ollama:
 
 ```bash
-ollama pull mistral
-ollama serve          # keep this running in a separate terminal
+ollama pull qwen2.5-coder:7b   # or mistral
+ollama serve
 ```
+
+Or use any OpenAI-compatible / Gemini endpoint via `.env` (`LLM_PROVIDER=openai_compatible` or `gemini`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`).
 
 ### 3. Backend
 
@@ -203,11 +207,13 @@ Events: `issues` (opened + labeled `bug`)
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `GITHUB_TOKEN` | ✅ | Personal access token — needs `repo` scope to push branches and open PRs |
-| `GITHUB_REPO` | ✅ | Target repo in `owner/repo` format (default: `HEAVENLYBEING112/triage`) |
+| `GITHUB_TOKEN` | Optional | Personal access token — needed to fetch repo files, push branches, and open PRs |
+| `GITHUB_REPO` | Optional | Target repo in `owner/repo` format (default: `HEAVENLYBEING112/triage`) |
 | `GITHUB_WEBHOOK_SECRET` | Optional | Validates webhook payloads from GitHub |
-
-Ollama runs locally at `http://localhost:11434` — no API key required.
+| `LLM_PROVIDER` | Optional | `ollama` (default), `openai_compatible`, or `gemini` |
+| `LLM_MODEL` | Optional | Model name (e.g. `mistral`, `qwen2.5-coder:7b`, `gemini-2.5-flash`) |
+| `LLM_BASE_URL` | Optional | Base URL for Ollama (`http://localhost:11434`) or OpenAI-compatible endpoints |
+| `LLM_API_KEY` | Optional | API key when using cloud LLM providers |
 
 ---
 
@@ -262,22 +268,26 @@ the-reproducer/
 
 ## 🧠 Extending The Reproducer
 
+## 🧩 Supported Languages (`backend/agents/languages/`)
+
+| Language | Aliases | Sandbox Image | Test Framework | Deterministic Trace & Compiler Parser |
+|----------|---------|---------------|----------------|--------------------------------------|
+| Python | `py`, `python3` | `python:3.11-slim` | `pytest` | Tracebacks + `ast.parse` syntax fixer |
+| JavaScript | `js`, `node` | `node:20-slim` | `jest` | V8 stack frames |
+| TypeScript | `ts` | `node:20-slim` | `jest` | `tsc` + V8 stack frames |
+| Java | — | `eclipse-temurin:21-alpine` | `junit` | `javac` errors + JVM stack frames |
+| C++ | `c++`, `cxx`, `cc` | `gcc:14-bookworm` | `googletest` | `g++`/`clang++` + ASan/UBSan frames |
+| Rust | `rs` | `rust:1.77-slim` | `cargo test` | `rustc` errors + panic backtraces |
+| Go | `golang` | `golang:1.22-alpine` | `go test` | Go compiler errors + `panic:` frames |
+| Dart | `flutter` | `dart:stable` | `dart test` | Dart CFE errors + VM stack frames |
+| Swift | — | `swift:5.10-slim` | `xctest` | `swiftc` errors + `Fatal error:` traces |
+| Ruby | `rb` | `ruby:3.3-slim` | `rspec` | Ruby stack frames |
+| PHP | — | `php:8.3-cli` | `phpunit` | PHP error/line traces |
+
 ### Add a new language
 
-1. Add the Docker image to `LANGUAGE_IMAGES` in `agents/sandbox.py`
-2. Add the test framework mapping in `agents/test_gen.py`
-3. Add the dependency installer block in `_build_script()`
-
-### Add a new agent
-
-1. Create `backend/agents/my_agent.py`
-2. Add the step to `orchestrator.py`
-3. Add prompt templates to `prompts.py`
-4. Add the output model to `models.py`
+Add a `LanguagePlugin` entry in `backend/agents/languages/builtins.py` with its image, extensions, script runner, crash parser, and fallback test template.
 
 ### Change the LLM
 
-The default model is `mistral` via Ollama. To switch:
-
-1. `ollama pull <model-name>`
-2. Update the model name in each agent's `_call_llm()` method
+Set `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, and `LLM_API_KEY` in `.env`. All agents share `backend/llm_client.py`.
