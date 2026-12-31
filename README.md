@@ -1,61 +1,96 @@
 # ⟳ The Reproducer
 
-> **Autonomous Issue Triage · Bug Reproduction · Self-Healing Agent**
+> **Autonomous Multi-Language Issue Triage · Bug Reproduction · Verified Self-Healing Agent**
 
-Paste a GitHub issue (or point a webhook at your repo) and The Reproducer will:
+Paste a GitHub issue, raw code snippet, or connect a GitHub webhook, and **The Reproducer** will:
 
-1. Parse the issue with an LLM
-2. Fetch the real source files from your GitHub repo
-3. Execute the bug in an ephemeral Docker sandbox
-4. Locate the exact crash site (file · line · function)
-5. Generate a minimal patch
-6. Write a failing → passing test
-7. Push the fix to a branch and open a Pull Request
+1. **Screen** issue text for prompt injection and unsafe shell commands
+2. **Parse & route** the reproduction steps across **11 languages** (Python, JS/TS, Java, C++, Rust, Go, Dart, Swift, Ruby, PHP)
+3. **Fetch** matching source files from your GitHub repository
+4. **Reproduce** the crash inside an ephemeral Docker container (or isolated local temp sandbox)
+5. **Pinpoint** the fault deterministically (`file · line · function`) from compiler & runtime traces
+6. **Generate & verify** a minimal patch (re-running the sandbox to confirm exit code `0`)
+7. **Synthesize** a regression test and optionally open a Pull Request + issue comment
+
+---
+
+## ⚡ Key Engineering Highlights
+
+- **Deterministic-First Pipeline (Low Latency & Low Token Cost):**
+  - `Investigator`, `CrashAnalyzer`, `VerdictGuard`, and Python `SyntaxError` repairs resolve deterministically before calling an LLM.
+  - `PatchArchitect` targets only the matched crash file and uses compact `±50`-line window `SEARCH/REPLACE` edits for files over 120 lines.
+- **Modular Language Registry (`backend/agents/languages/`):** Every language is a self-contained `LanguagePlugin` defining its runtime image, compile/run command, deterministic trace parser, raw-code detector, and test framework.
+- **Pluggable LLM Backend (`backend/llm_client.py`):** Switch cleanly between local **Ollama** (`qwen2.5-coder:7b`, `mistral`), **OpenAI-compatible** APIs (OpenAI, Groq, OpenRouter, DeepSeek, local MLX/vLLM), or **Google Gemini** via `.env`.
+- **Verified Self-Healing:** Re-runs generated standalone patches in the sandbox (`Patch verified in sandbox ✓ (exit 0)`) and logs LLM call/character telemetry per run.
 
 ---
 
 ## 🏗️ Architecture
 
 ```
-Issue Text / GitHub Webhook
+Issue Text / Code Snippet / GitHub Webhook
          │
          ▼
-┌─────────────────┐
-│  Safety Proxy   │  Blocks prompt injection & dangerous commands
-└────────┬────────┘
+┌──────────────────────┐
+│    Safety Proxy      │  Blocks prompt injection & dangerous shell patterns
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│  Investigator   │  LLM parses issue → structured JSON (language, steps, deps)
-└────────┬────────┘
+┌──────────────────────┐
+│    Investigator      │  Raw-code / fenced-block fast-path → LLM fallback
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│  GitHub Fetch   │  Pulls real source files from your repo for context
-└────────┬────────┘
+┌──────────────────────┐
+│    GitHub Fetch      │  Fetches matching multi-language source files
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│  Sandbox Pilot  │  Ephemeral Docker (256 MB · no network · read-only)
-└────────┬────────┘   Falls back to local execution on Windows
+┌──────────────────────┐
+│    Sandbox Pilot     │  Ephemeral Docker (256 MB, --network none) or isolated local tmpdir
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│ Crash Analyzer  │  Stack trace → file : line : function
-└────────┬────────┘
+┌──────────────────────┐
+│   Crash Analyzer     │  Deterministic multi-language trace/compiler parser → LLM fallback
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│  Verdict Guard  │  Reproduced? · Severity · Confidence %
-└────────┬────────┘
+┌──────────────────────┐
+│    Verdict Guard     │  Deterministic exit/signature triage → LLM fallback
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│ Patch Architect │  Minimal fix + git diff
-└────────┬────────┘   SyntaxErrors fixed deterministically via ast.parse
+┌──────────────────────┐
+│   Patch Architect    │  AST syntax fix or crash-file SEARCH/REPLACE patch + unified diff
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│ Test Generator  │  FAIL before fix → PASS after fix
-└────────┬────────┘
+┌──────────────────────┐
+│  Sandbox Re-Verify   │  Re-executes patch to confirm exit code 0
+└────────┬─────────────┘
          ▼
-┌─────────────────┐
-│  GitHub Agent   │  Push branch · Open PR · Post issue comment
-└─────────────────┘
+┌──────────────────────┐
+│   Test Generator     │  Failing → Passing test in language's native framework
+└────────┬─────────────┘
+         ▼
+┌──────────────────────┐
+│    GitHub Agent      │  Pushes branch · Opens Pull Request · Posts issue summary
+└──────────────────────┘
 ```
+
+---
+
+## 🧩 Supported Languages
+
+| Language | Aliases | Sandbox Image | Test Framework | Deterministic Trace & Compiler Parser |
+|----------|---------|---------------|----------------|--------------------------------------|
+| **Python** | `py`, `python3` | `python:3.11-slim` | `pytest` | Tracebacks + `ast.parse` syntax fixer |
+| **JavaScript** | `js`, `node` | `node:20-slim` | `jest` | V8 stack frames |
+| **TypeScript** | `ts` | `node:20-slim` | `jest` | `tsc` diagnostics + V8 stack frames |
+| **Java** | — | `eclipse-temurin:21-alpine` | `junit` | `javac` errors + JVM stack frames |
+| **C++** | `c++`, `cxx`, `cc` | `gcc:14-bookworm` | `googletest` | `g++`/`clang++`, ASan/UBSan & uncaught exceptions |
+| **Rust** | `rs` | `rust:1.77-slim` | `cargo test` | `rustc` diagnostics + `panicked at` frames |
+| **Go** | `golang` | `golang:1.22-alpine` | `go test` | Go compiler errors + `panic:` stack frames |
+| **Dart** | `flutter` | `dart:stable` | `dart test` | Dart CFE errors + VM stack frames |
+| **Swift** | — | `swift:5.10-slim` | `xctest` | `swiftc` errors + `Fatal error:` traces |
+| **Ruby** | `rb` | `ruby:3.3-slim` | `rspec` | Ruby stack frames |
+| **PHP** | — | `php:8.3-cli` | `phpunit` | PHP error & line traces |
+
+> Companion multi-language benchmark suite (108 cases across 9 languages): [`HEAVENLYBEING112/triage`](https://github.com/HEAVENLYBEING112/triage)
 
 ---
 
@@ -63,12 +98,10 @@ Issue Text / GitHub Webhook
 
 ### Prerequisites
 
-| Tool | Version |
-|------|---------|
-| Python | 3.11+ |
-| Node.js | 20+ |
-| Docker | any recent version (optional — falls back to local) |
-| Ollama | latest (`mistral` model) |
+- **Python** 3.11+
+- **Node.js** 20+
+- **Docker** (optional — automatically falls back to isolated local temp execution)
+- **LLM** (optional for deterministic cases — Ollama locally or any OpenAI-compatible / Gemini key)
 
 ### 1. Clone & configure
 
@@ -76,189 +109,111 @@ Issue Text / GitHub Webhook
 git clone https://github.com/HEAVENLYBEING112/Reproducer
 cd Reproducer
 cp .env.example .env
-# Edit .env — add GITHUB_TOKEN and optionally configure LLM_PROVIDER / LLM_MODEL
+# Edit .env to configure GITHUB_TOKEN and LLM_PROVIDER / LLM_MODEL
 ```
 
-### 2. Configure the LLM (Local Ollama or Cloud API)
+### 2. Configure an LLM (Optional)
 
-For local execution with Ollama:
+**Local via Ollama:**
 
 ```bash
 ollama pull qwen2.5-coder:7b   # or mistral
 ollama serve
 ```
 
-Or use any OpenAI-compatible / Gemini endpoint via `.env` (`LLM_PROVIDER=openai_compatible` or `gemini`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`).
+**Cloud / OpenAI-compatible / Gemini:** set `LLM_PROVIDER` (`openai_compatible` or `gemini`), `LLM_MODEL`, `LLM_BASE_URL`, and `LLM_API_KEY` in `.env`.
 
-### 3. Backend
+### 3. Start the Backend
 
 ```bash
-cd backend
-pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
+uvicorn backend.main:app --reload --port 8000
 ```
 
-### 4. Frontend
+### 4. Start the Frontend
 
 ```bash
 cd frontend
 npm install
 npm run dev
-# Opens at http://localhost:3000
+# Opens at http://localhost:3000 (or Vite's assigned port)
 ```
 
-### 5. (Optional) Docker Compose
+### 5. Run the Test Suite
 
 ```bash
-# Build the sandbox base image first
-docker build -t reproducer-sandbox:latest docker/sandbox/
-
-# Start everything
-GITHUB_TOKEN=your-token docker compose up
-```
-
----
-
-## 🎬 Demo Run
-
-```bash
-cd demo
-python demo_run.py
-```
-
-Expected output:
-
-```
-══════════════════════════════════════════════════════════════
-  THE REPRODUCER — Demo Run
-══════════════════════════════════════════════════════════════
-
-  ▶ [SAFETY_PROXY]    Scanning issue text for injection patterns…
-  ✓ [SAFETY_PROXY]    Safety check passed.
-  ▶ [INVESTIGATOR]    Calling LLM to parse issue structure…
-  ✓ [INVESTIGATOR]    Detected python issue. 3 steps extracted.
-  ▶ [GITHUB]          Fetching relevant files from repo…
-  ✓ [GITHUB]          Fetched 1 file(s): sample.py
-  ▶ [SANDBOX_PILOT]   Spinning up ephemeral Docker container…
-  ✓ [SANDBOX_PILOT]   Exit code 1 — crash confirmed in sandbox ✓
-  ▶ [CRASH_ANALYZER]  Parsing stack trace…
-  ✓ [CRASH_ANALYZER]  Fault: sample.py:14 in divide()
-  ✓ [VERDICT_GUARD]   REPRODUCED ✓ — Severity: HIGH — Confidence: 94%
-  ✓ [PATCH_ARCHITECT] Patch ready — 2 lines changed.
-  ✓ [TEST_GENERATOR]  test_divide_zero_raises_error: FAIL→PASS ✓
-  ✓ [GITHUB]          Fix pushed & PR opened: https://github.com/…/pull/1
-  ✓ [ORCHESTRATOR]    Pipeline complete — evidence bundle ready.
-
-══════════════════════════════════════════════════════════════
-  STATUS: COMPLETE
-══════════════════════════════════════════════════════════════
+pytest -v backend/tests
 ```
 
 ---
 
 ## 🌐 API Reference
 
-### Submit an issue
-
-```bash
-curl -X POST http://localhost:8000/api/analyze \
-  -H "Content-Type: application/json" \
-  -d @demo/sample_issue.json
-# → {"job_id": "abc-123", "status": "accepted"}
-```
-
-### Poll status
-
-```bash
-curl http://localhost:8000/api/status/abc-123
-```
-
-### Stream live logs (SSE)
-
-```bash
-curl http://localhost:8000/api/stream/abc-123
-```
-
-### Download evidence bundle
-
-```bash
-curl http://localhost:8000/api/download/abc-123/bundle > evidence.json
-```
-
-### List recent jobs
-
-```bash
-curl http://localhost:8000/api/jobs?limit=5
-```
-
-### GitHub Webhook
-
-Point your repo's webhook to:
-
-```
-POST http://your-server:8000/api/webhook/github
-```
-
-Events: `issues` (opened + labeled `bug`)
+| Method & Path | Description |
+|---|---|
+| `POST /api/analyze` | Submit `issue_text`, optional `repo_url`, `issue_number`, `language_hint` |
+| `GET /api/status/{job_id}` | Poll full `PipelineResult` for a job |
+| `GET /api/stream/{job_id}` | Stream live agent logs via Server-Sent Events (`text/event-stream`) |
+| `GET /api/download/{job_id}/bundle` | Download complete JSON evidence bundle |
+| `GET /api/jobs?limit=10` | List recent pipeline jobs |
+| `POST /api/webhook/github` | GitHub `issues` webhook receiver (with HMAC verification) |
 
 ---
 
 ## ⚙️ Environment Variables
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `GITHUB_TOKEN` | Optional | Personal access token — needed to fetch repo files, push branches, and open PRs |
-| `GITHUB_REPO` | Optional | Target repo in `owner/repo` format (default: `HEAVENLYBEING112/triage`) |
-| `GITHUB_WEBHOOK_SECRET` | Optional | Validates webhook payloads from GitHub |
-| `LLM_PROVIDER` | Optional | `ollama` (default), `openai_compatible`, or `gemini` |
-| `LLM_MODEL` | Optional | Model name (e.g. `mistral`, `qwen2.5-coder:7b`, `gemini-2.5-flash`) |
-| `LLM_BASE_URL` | Optional | Base URL for Ollama (`http://localhost:11434`) or OpenAI-compatible endpoints |
-| `LLM_API_KEY` | Optional | API key when using cloud LLM providers |
-
----
-
-## 🔒 Security
-
-- Docker containers run with `--network disabled`, `--memory 256m`, `--read-only`, `user=nobody`
-- Safety proxy blocks: prompt injection, `rm -rf`, curl-to-bash, fork bombs, and other dangerous patterns
-- GitHub webhook payloads are verified via HMAC signature when `GITHUB_WEBHOOK_SECRET` is set
-- `GITHUB_TOKEN` is read from `.env` — never hardcoded in source
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GITHUB_TOKEN` | `""` | Personal access token (`repo` scope) for fetching source files, pushing branches, and opening PRs |
+| `GITHUB_REPO` | `HEAVENLYBEING112/triage` | Default target repository (`owner/repo`) |
+| `GITHUB_WEBHOOK_SECRET` | `""` | Optional HMAC secret for validating GitHub webhooks |
+| `LLM_PROVIDER` | `ollama` | `ollama`, `openai_compatible`, or `gemini` |
+| `LLM_MODEL` | `mistral` | Model name (e.g. `qwen2.5-coder:7b`, `gpt-4o-mini`, `gemini-2.5-flash`) |
+| `LLM_BASE_URL` | `http://localhost:11434` | Endpoint URL for Ollama or OpenAI-compatible servers |
+| `LLM_API_KEY` | `""` | API key for cloud LLM providers |
 
 ---
 
 ## 📁 Project Structure
 
 ```
-the-reproducer/
+Reproducer/
 ├── backend/
-│   ├── main.py              # FastAPI app — endpoints & SSE streaming
-│   ├── models.py            # Pydantic models for all pipeline stages
-│   ├── orchestrator.py      # 9-step pipeline coordinator
-│   ├── prompts.py           # All LLM prompt templates
-│   ├── webhook.py           # GitHub webhook handler
+│   ├── main.py                      # FastAPI endpoints & SSE streaming
+│   ├── models.py                    # Pydantic schemas for pipeline stages
+│   ├── llm_client.py                # Pluggable Ollama / OpenAI-compatible / Gemini client
+│   ├── orchestrator.py              # End-to-end pipeline + post-patch sandbox verification
+│   ├── prompts.py                   # Compact multi-language & SEARCH/REPLACE prompts
+│   ├── webhook.py                   # GitHub webhook verification & handler
 │   ├── requirements.txt
-│   └── agents/
-│       ├── safety.py        # Anti-injection proxy
-│       ├── investigator.py  # Issue parser — LLM + ast.parse pre-check
-│       ├── sandbox.py       # Docker executor with Windows local fallback
-│       ├── analyzer.py      # Crash analyzer — LLM + regex fallback
-│       ├── verdict.py       # Verdict evaluator (LLM)
-│       ├── patch.py         # Fix generator — deterministic for SyntaxError, LLM otherwise
-│       ├── test_gen.py      # Test writer (LLM)
-│       └── github_agent.py  # Repo fetch · push_fix · create_pull_request · post comment
+│   ├── agents/
+│   │   ├── languages/               # Modular LanguagePlugin registry & parsers
+│   │   │   ├── base.py
+│   │   │   ├── builtins.py
+│   │   │   └── __init__.py
+│   │   ├── safety.py                # Prompt-injection & command filter
+│   │   ├── investigator.py          # Issue parser (deterministic fast-paths + LLM)
+│   │   ├── sandbox.py               # Docker / isolated local execution
+│   │   ├── analyzer.py              # Multi-language stack/compiler trace analyzer
+│   │   ├── verdict.py               # Deterministic + LLM verdict evaluator
+│   │   ├── patch.py                 # Crash-file patcher + SEARCH/REPLACE diffing
+│   │   ├── test_gen.py              # Native framework test generator
+│   │   └── github_agent.py          # Multi-language repo fetch, push & PR automation
+│   └── tests/                       # Unit & live sandbox E2E test suite
 ├── frontend/
 │   ├── src/
-│   │   ├── App.jsx          # Full dashboard UI with Sandbox + GitHub tabs
-│   │   └── main.jsx
-│   ├── index.html
+│   │   ├── App.jsx                  # Dashboard with repo/language controls & live tabs
+│   │   ├── components/UiPrimitives.jsx
+│   │   └── constants/reproducer.js
 │   ├── package.json
 │   └── vite.config.js
 ├── docker/
-│   └── sandbox/
-│       └── Dockerfile       # Sandbox base image
+│   └── sandbox/Dockerfile
 ├── demo/
-│   ├── demo_run.py          # CLI demo
-│   └── sample_issue.json    # Sample input
+│   ├── demo_run.py
+│   └── sample_issue.json
 ├── docker-compose.yml
 ├── .env.example
 └── README.md
@@ -268,26 +223,5 @@ the-reproducer/
 
 ## 🧠 Extending The Reproducer
 
-## 🧩 Supported Languages (`backend/agents/languages/`)
-
-| Language | Aliases | Sandbox Image | Test Framework | Deterministic Trace & Compiler Parser |
-|----------|---------|---------------|----------------|--------------------------------------|
-| Python | `py`, `python3` | `python:3.11-slim` | `pytest` | Tracebacks + `ast.parse` syntax fixer |
-| JavaScript | `js`, `node` | `node:20-slim` | `jest` | V8 stack frames |
-| TypeScript | `ts` | `node:20-slim` | `jest` | `tsc` + V8 stack frames |
-| Java | — | `eclipse-temurin:21-alpine` | `junit` | `javac` errors + JVM stack frames |
-| C++ | `c++`, `cxx`, `cc` | `gcc:14-bookworm` | `googletest` | `g++`/`clang++` + ASan/UBSan frames |
-| Rust | `rs` | `rust:1.77-slim` | `cargo test` | `rustc` errors + panic backtraces |
-| Go | `golang` | `golang:1.22-alpine` | `go test` | Go compiler errors + `panic:` frames |
-| Dart | `flutter` | `dart:stable` | `dart test` | Dart CFE errors + VM stack frames |
-| Swift | — | `swift:5.10-slim` | `xctest` | `swiftc` errors + `Fatal error:` traces |
-| Ruby | `rb` | `ruby:3.3-slim` | `rspec` | Ruby stack frames |
-| PHP | — | `php:8.3-cli` | `phpunit` | PHP error/line traces |
-
-### Add a new language
-
-Add a `LanguagePlugin` entry in `backend/agents/languages/builtins.py` with its image, extensions, script runner, crash parser, and fallback test template.
-
-### Change the LLM
-
-Set `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, and `LLM_API_KEY` in `.env`. All agents share `backend/llm_client.py`.
+- **Add a new language:** Add a `LanguagePlugin` entry in `backend/agents/languages/builtins.py` specifying its `docker_image`, `extensions`, `step_builder_fn`, `crash_parser_fn`, and `test_framework`.
+- **Switch models/providers:** Set `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, and `LLM_API_KEY` in `.env`.
